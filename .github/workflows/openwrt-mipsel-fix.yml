@@ -1,0 +1,84 @@
+name: Build OpenWrt mipsel_24kc (EasyTier route-retry fix)
+
+# 目的：给 opkg 固件（含 24.10.8 / mipsel_24kc，如 Newifi D2 / MT7621）出一份
+# 打过「路由安装失败不再登记为成功」补丁的 easytier-core / easytier-cli。
+#
+# 产出资产名必须与 luci-app-easytier 的 easytier/Makefile 期望一致：
+#   https://github.com/qwgaan/EasyTier/releases/download/v<版本>/easytier-linux-mipsel-v<版本>.zip
+#
+# mips/mipsel 的 ipk 里不含 easytier-web（Makefile 里 depends on !(mips||mipsel)），
+# 所以 zip 里只放 core + cli，和官方 mipsel 包一致。
+#
+# 触发：往 ci/mipsel 分支推任意提交。
+
+on:
+  push:
+    branches: ['ci/mipsel']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布 tag（如 v2.7.0-fix1）'
+        required: true
+        default: 'v2.7.0-fix1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: mipsel-unknown-linux-musl
+      VERSION: ${{ inputs.version || 'v2.7.0-fix1' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Prepare build environment (rust + musl gcc for mips)
+        uses: ./.github/actions/prepare-build
+        with:
+          target: mipsel-unknown-linux-musl
+          pnpm: 'false'
+          gui: 'false'
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build easytier-core / easytier-cli
+        env:
+          RUSTC_BOOTSTRAP: 1
+        run: |
+          set -euo pipefail
+          ls -d ./musl_gcc/* 2>/dev/null || true
+          cargo build -r --target "$TARGET" -Z build-std=std,panic_abort \
+            --package=easytier --features=jemalloc
+          ls -l "target/$TARGET/release/easytier-core" "target/$TARGET/release/easytier-cli"
+          file "target/$TARGET/release/easytier-core"
+
+      - name: Assemble release zip
+        run: |
+          set -euo pipefail
+          BIN=target/$TARGET/release
+          mkdir -p out
+          cp "$BIN/easytier-core" "$BIN/easytier-cli" out/
+          chmod 755 out/*
+
+          curl -sSL --retry 3 -o /tmp/upx.tar.xz \
+            https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz
+          tar xJf /tmp/upx.tar.xz -C /tmp
+          /tmp/upx-4.2.4-amd64_linux/upx --lzma --best out/easytier-core out/easytier-cli || true
+
+          echo "=== 产物 ==="
+          ls -l out
+          echo "=== 版本（应带本次提交短 hash，而非官方 8b7f1f01） ==="
+          ./out/easytier-core --version || true
+          sha256sum out/easytier-core out/easytier-cli
+
+          cd out && zip -qr "../easytier-linux-mipsel-${VERSION}.zip" .
+
+      - name: Publish asset to existing release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          draft: false
+          prerelease: false
+          files: easytier-linux-mipsel-${{ env.VERSION }}.zip
+          token: ${{ secrets.GITHUB_TOKEN }}
